@@ -48,7 +48,14 @@ from daemon.text_cleaner import split_sentences
 
 MODEL_ID = "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit"
 MODEL_DISPLAY_NAME = "Qwen3-TTS-0.6B-8bit"
-DEFAULT_CACHE_LINK = Path.home() / ".cache" / "modelscope" / "hub" / "models" / MODEL_ID
+DEFAULT_HF_HUB_DIR = (
+    Path.home()
+    / ".cache"
+    / "huggingface"
+    / "hub"
+    / "models--mlx-community--Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit"
+)
+DEFAULT_MODELSCOPE_CACHE_LINK = Path.home() / ".cache" / "modelscope" / "hub" / "models" / MODEL_ID
 SUPPORTED_VOICES = {
     "vivian",
     "serena",
@@ -62,30 +69,43 @@ SUPPORTED_VOICES = {
 }
 
 
+def _is_valid_model_dir(path: Path) -> bool:
+    return (path / "config.json").is_file() and (path / "model.safetensors").is_file()
+
+
 def resolve_local_model_dir(custom_path: Optional[str] = None) -> Optional[Path]:
-    """Resolve local ModelScope cache directory without touching the network."""
+    """Resolve existing local HuggingFace or ModelScope cache directory without touching the network."""
     candidates: List[Path] = []
     if custom_path:
         candidates.append(Path(custom_path).expanduser())
     env_path = os.environ.get("QWENSPEAK_MODEL_PATH")
     if env_path:
         candidates.append(Path(env_path).expanduser())
-    candidates.append(DEFAULT_CACHE_LINK)
-    # Also check direct snapshot folder used by ModelScope
-    candidates.append(
+
+    # 1. HuggingFace Hub local cache snapshots (~/.cache/huggingface/hub/...)
+    hf_snapshots = DEFAULT_HF_HUB_DIR / "snapshots"
+    if hf_snapshots.is_dir():
+        for snap in sorted(hf_snapshots.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            candidates.append(snap)
+
+    # 2. ModelScope local cache (~/.cache/modelscope/...)
+    candidates.append(DEFAULT_MODELSCOPE_CACHE_LINK)
+    ms_snapshots = (
         Path.home()
         / ".cache"
         / "modelscope"
         / "models"
         / "mlx-community--Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit"
         / "snapshots"
-        / "master"
     )
+    if ms_snapshots.is_dir():
+        for snap in sorted(ms_snapshots.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            candidates.append(snap)
 
     for cand in candidates:
         if cand.exists() or cand.is_symlink():
             real = Path(os.path.realpath(str(cand)))
-            if (real / "config.json").is_file() and (real / "model.safetensors").is_file():
+            if _is_valid_model_dir(real):
                 return real
     return None
 
@@ -190,10 +210,26 @@ class TTSEngine:
             os.environ["TRANSFORMERS_OFFLINE"] = "1"
             return local_dir
 
-        # Fallback only when local cache does not exist
-        from modelscope import snapshot_download
+        # No local cache found: download once (HuggingFace default with automatic ModelScope fallback)
+        use_modelscope = os.environ.get("QWENSPEAK_USE_MODELSCOPE", "").strip().lower() in ("1", "true", "yes")
+        if not use_modelscope:
+            try:
+                from huggingface_hub import snapshot_download as hf_snapshot_download
 
-        downloaded = snapshot_download(MODEL_ID)
+                downloaded = hf_snapshot_download(repo_id=MODEL_ID)
+                return Path(os.path.realpath(downloaded))
+            except Exception as hf_exc:
+                try:
+                    sys.stderr.write(
+                        f"[daemon] HuggingFace download failed ({hf_exc}); falling back to ModelScope mirror...\n"
+                    )
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+
+        from modelscope import snapshot_download as ms_snapshot_download
+
+        downloaded = ms_snapshot_download(MODEL_ID)
         return Path(os.path.realpath(downloaded))
 
     def preload(self, warmup: bool = True) -> Dict[str, Any]:

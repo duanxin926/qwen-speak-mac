@@ -1,57 +1,59 @@
-# QwenSpeak
+<p align="center">
+  <strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a>
+</p>
 
-原生 macOS 快捷键划词朗读应用（Swift 6 菜单栏 App + 本地 MLX `Qwen3-TTS-0.6B` 热常驻流式语音引擎）。
+<h1 align="center">QwenSpeak</h1>
 
-## 核心特性
+<p align="center">
+  Native macOS menu-bar hotkey TTS reader powered by local Apple Silicon MLX <code>Qwen3-TTS-0.6B</code>.
+</p>
 
-- **100% 本地离线推理**：直接加载本机 Apple Silicon Metal 加速的 `mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit`（优先纯离线读取本地 ModelScope 缓存），无需云端 API，隐私零外泄。
-- **~120–180ms 热常驻首包瞬发**：守护进程启动时预热模型并编译 Metal Shader；支持按需释放显存或空闲 `15 / 30` 分钟自动休眠并在下次朗读时无缝唤醒。
-- **一键划词朗读，再按即停**：默认全局快捷键 **`⌥R`（Option + R）**，支持在偏好设置中点击录制任意自定义快捷键；采用 `AXUIElement` 零干扰直取 + 通用 `⌘C` 无损剪贴板还原双通道取词，完美兼容 Safari、Chrome、Arc、飞书、Obsidian、Cursor 与 PDF。
-- **顶部灵动悬浮胶囊（HUD Capsule）**：不抢焦点的深色毛玻璃悬浮胶囊（全屏空间可见），带 5 根实时同步音频 RMS 的声波柱、当前句预览、**`0.8x–2.0x` 不变调实时倍速切换**（`AVAudioUnitTimePitch` 0ms 生效）、暂停/继续与停止。
-- **6 款高质量音色**：`Vivian`（默认）、`Serena`、`Dylan`、`Eric`、`Ryan`、`Uncle Fu`，支持菜单栏一键切换与试听。
-- **无孤儿进程保障**：主程序退出自动优雅关闭 Python 守护进程；Python 端内置 2 秒父 PID 看门狗，主进程异常终止也会自动释放显存并退出。
+<p align="center">
+  <img src="https://img.shields.io/badge/Apple%20Silicon-M1--M5%20%C2%B7%20macOS%2014%2B-000000?style=flat-square&logo=apple" alt="Apple Silicon" />
+  <img src="https://img.shields.io/badge/MLX-Qwen3--TTS--0.6B-2563EB?style=flat-square" alt="MLX Qwen3-TTS-0.6B" />
+  <img src="https://img.shields.io/badge/License-MITNC--1.0-16A34A?style=flat-square" alt="License MITNC-1.0" />
+</p>
 
-## 快速构建与安装
+<p align="center">
+  <img src="./docs/media/qwenspeak-preview.png" alt="QwenSpeak Floating Capsule and Preferences Preview" width="600" />
+</p>
+
+## Highlights
+
+- **~125ms Metal Streaming First-Chunk Latency** — Hot-resident local `mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit` daemon pre-compiles Metal shaders on startup for instant speech synthesis.
+- **100% Offline & Private** — Runs completely on-device via Apple Silicon unified memory with local loopback token auth (`127.0.0.1`); zero text ever leaves your Mac.
+- **Global Hotkey (`⌥R`) & Lossless Dual-Channel Capture** — Press once to read any selection, press again to stop immediately. Uses `AXUIElement` first, falling back to clean `⌘C` with full clipboard backup/restore across browsers, Electron apps, and PDFs.
+- **Non-Activating Floating HUD Capsule** — Sleek top-center frosted capsule stays visible over full-screen spaces with a live 5-bar RMS waveform and sentence preview without stealing focus.
+- **0ms Pitch-Preserved Speed Control (`0.8x–2.0x`)** — Built on `AVAudioEngine` + `AVAudioUnitTimePitch`, letting you adjust speed mid-sentence without re-synthesizing or chipmunk distortion.
+- **6 Bilingual Voices & Smart Memory Policy** — Includes `Vivian`, `Serena`, `Dylan`, `Eric`, `Ryan`, and `Uncle Fu`, plus configurable hot residency or 15/30-minute idle VRAM auto-unload.
+
+## Installation
+
+> **Prerequisite:** Apple Silicon Mac (`macOS 14+`) with [`uv`](https://docs.astral.sh/uv/) installed (`curl -LsSf https://astral.sh/uv/install.sh | sh`). On first launch, QwenSpeak automatically bootstraps its isolated Python 3.12 MLX environment and downloads `Qwen3-TTS-0.6B-8bit` (supporting both HuggingFace and ModelScope caches/mirrors).
+
+### Option A: Prebuilt Release (Recommended)
+
+1. Download `QwenSpeak-v0.1.0-macos-arm64.zip` from [GitHub Releases](https://github.com/duanxin926/qwen-speak-mac/releases).
+2. Unzip and drag `QwenSpeak.app` into `/Applications`, then open it (if Gatekeeper warns on ad-hoc signed builds, right-click → **Open** or run `xattr -cr /Applications/QwenSpeak.app`).
+
+### Option B: Build from Source
 
 ```bash
-# 1. 初始化 Python 3.12 MLX 运行时（自动使用阿里云 PyPI 镜像）
+git clone https://github.com/duanxin926/qwen-speak-mac.git
+cd qwen-speak-mac
 ./scripts/install.sh
-
-# 2. 编译 arm64 Release 二进制、生成图标、打包并签名安装至 /Applications/QwenSpeak.app
-./scripts/build_app.sh
-
-# 3. 启动应用
 open /Applications/QwenSpeak.app
 ```
 
-> **首次使用权限提示**：若要在 Chrome / 飞书 / Obsidian / Cursor 等 App 中全局划词朗读，请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 `QwenSpeak.app`（也可在菜单栏 →「偏好设置与快捷键…」中一键直达）。
+## Accessibility Permission
 
-## 开发与测试
+To capture selected text in third-party apps (Chrome, Arc, Obsidian, Cursor, PDFs, etc.), enable **QwenSpeak** once in **System Settings → Privacy & Security → Accessibility**.
 
-```bash
-# 运行 Python 清洗、QPCM 协议及本地真实 MLX 流式集成测试
-"$HOME/Library/Application Support/QwenSpeak/venv/bin/python" -m unittest discover -s Tests -p "test_*.py" -v
+> **Tip for local rebuilds:** Rebuilding with an ad-hoc signature changes the app's `CDHash`. If `⌥R` stops capturing text after a local rebuild, refresh the permission entry with:
+> ```bash
+> tccutil reset Accessibility com.duanxin.QwenSpeak
+> ```
 
-# 运行 Swift 6 核心自测（兼容无完整 Xcode 的 Command Line Tools 环境）
-swift run QwenSpeakCoreSelfTest
+## License
 
-# 导出原生界面 @2x 预览图（无需录屏权限）
-/Applications/QwenSpeak.app/Contents/MacOS/QwenSpeak --dump-ui-preview /tmp/qwenspeak-preview.png
-```
-
-## 项目结构
-
-```text
-├── daemon/
-│   ├── qwen_tts_daemon.py     # 本地 127.0.0.1 流式 HTTP 守护进程 + MLX 引擎 + 看门狗
-│   ├── protocol.py            # QPCM 二进制流式音频帧编解码
-│   └── text_cleaner.py        # Markdown 噪音清洗与语义分句
-├── Sources/
-│   ├── QwenSpeakCore/         # 协议解析、快捷键模型与设置持久化核心库
-│   ├── QwenSpeakCoreSelfTest/ # 零依赖 Swift 6 核心单元测试运行器
-│   └── QwenSpeak/             # Swift 6 原生菜单栏、HUD 胶囊、AVAudioEngine 与偏好设置
-├── Tests/
-│   ├── QwenSpeakCoreTests/    # XCTest 单元测试
-│   └── test_text_cleaner_and_protocol.py  # Python 单测与真实 MLX 集成测试
-└── scripts/                   # 环境初始化、图标生成与 .app 打包签名脚本
-```
+Released under the [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE).

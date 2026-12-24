@@ -4,13 +4,14 @@ import Security
 import Darwin
 
 /// Manages the local Python MLX Qwen3-TTS daemon lifecycle:
-/// - Automatically bootstraps ~/Library/Application Support/QwenSpeak/venv via uv + Aliyun PyPI mirror if absent
+/// - Automatically bootstraps ~/Library/Application Support/QwenSpeak/venv via uv
+///   (supports default PyPI with automatic Aliyun mirror fallback for China networks)
 /// - Binds strictly to 127.0.0.1 with a random per-launch X-QwenSpeak-Token
 /// - Passes parent PID for orphan-proof watchdog cleanup
 /// - Terminates child cleanly on app exit
 @MainActor
 final class DaemonManager {
-    private let aliyunPyPIIndex = "https://mirrors.aliyun.com/pypi/simple"
+    private let fallbackPyPIIndex = "https://mirrors.aliyun.com/pypi/simple"
     private let preferredPort: UInt16 = 18765
 
     private var process: Process?
@@ -96,9 +97,6 @@ final class DaemonManager {
             var env = ProcessInfo.processInfo.environment
             env["QWENSPEAK_TOKEN"] = authToken
             env["PYTHONUNBUFFERED"] = "1"
-            // Ensure local cache loading never hangs on offline checks
-            env["HF_HUB_OFFLINE"] = "1"
-            env["TRANSFORMERS_OFFLINE"] = "1"
             proc.environment = env
 
             let stdoutPipe = Pipe()
@@ -144,25 +142,46 @@ final class DaemonManager {
             throw NSError(
                 domain: "QwenSpeak.Daemon",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "未找到 uv，请先安装 uv 或运行 scripts/install.sh"]
+                userInfo: [NSLocalizedDescriptionKey: "未找到 uv，请先安装 uv (https://docs.astral.sh/uv/) 或运行 scripts/install.sh"]
             )
         }
 
         let venvPath = venvDir.path
         let pyPath = venvPythonURL.path
-        let indexURL = aliyunPyPIIndex
+        let customIndex = ProcessInfo.processInfo.environment["QWENSPEAK_PYPI_INDEX"]
+        let mirrorIndex = fallbackPyPIIndex
 
         try await Task.detached(priority: .userInitiated) {
             try Self.runCommand(executable: uvURL, arguments: ["venv", "--python", "3.12", venvPath])
-            try Self.runCommand(
-                executable: uvURL,
-                arguments: [
-                    "pip", "install",
-                    "--python", pyPath,
-                    "--default-index", indexURL,
-                    "mlx-audio", "modelscope"
-                ]
-            )
+            if let customIndex, !customIndex.isEmpty {
+                try Self.runCommand(
+                    executable: uvURL,
+                    arguments: [
+                        "pip", "install",
+                        "--python", pyPath,
+                        "--default-index", customIndex,
+                        "mlx-audio", "modelscope"
+                    ]
+                )
+            } else {
+                // Try default PyPI first; automatically fall back to Aliyun mirror on network/TLS failure
+                do {
+                    try Self.runCommand(
+                        executable: uvURL,
+                        arguments: ["pip", "install", "--python", pyPath, "mlx-audio", "modelscope"]
+                    )
+                } catch {
+                    try Self.runCommand(
+                        executable: uvURL,
+                        arguments: [
+                            "pip", "install",
+                            "--python", pyPath,
+                            "--default-index", mirrorIndex,
+                            "mlx-audio", "modelscope"
+                        ]
+                    )
+                }
+            }
         }.value
     }
 
@@ -225,9 +244,16 @@ final class DaemonManager {
     }
 
     private nonisolated static func locateUVBinary() -> URL? {
-        let home = NSHomeDirectory()
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                let candidate = "\(dir)/uv"
+                if FileManager.default.isExecutableFile(atPath: candidate) {
+                    return URL(fileURLWithPath: candidate)
+                }
+            }
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
         let candidates = [
-            "/Users/duanxin/.local/bin/uv",
             "\(home)/.local/bin/uv",
             "/opt/homebrew/bin/uv",
             "/usr/local/bin/uv"
@@ -235,14 +261,6 @@ final class DaemonManager {
         for path in candidates {
             if FileManager.default.isExecutableFile(atPath: path) {
                 return URL(fileURLWithPath: path)
-            }
-        }
-        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
-            for dir in pathEnv.split(separator: ":") {
-                let candidate = "\(dir)/uv"
-                if FileManager.default.isExecutableFile(atPath: candidate) {
-                    return URL(fileURLWithPath: candidate)
-                }
             }
         }
         return nil

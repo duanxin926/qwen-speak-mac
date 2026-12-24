@@ -4,13 +4,22 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 APP_NAME="QwenSpeak"
-INSTALL_DIR="${1:-/Applications}"
+INSTALL_DIR="/Applications"
+NO_KILL=false
+
+for arg in "$@"; do
+  case "${arg}" in
+    --no-kill) NO_KILL=true ;;
+    *) INSTALL_DIR="${arg}" ;;
+  esac
+done
+
 APP_BUNDLE="${INSTALL_DIR}/${APP_NAME}.app"
 STAGING_BUNDLE="${ROOT_DIR}/.build/${APP_NAME}.app"
 
 echo "[1/5] Ensuring local Python MLX virtual environment..."
 if [[ ! -x "${HOME}/Library/Application Support/QwenSpeak/venv/bin/python" ]]; then
-  bash "${SCRIPT_DIR}/install.sh"
+  bash "${SCRIPT_DIR}/install.sh" --venv-only
 else
   echo "  -> Found existing venv at ~/Library/Application Support/QwenSpeak/venv"
 fi
@@ -84,10 +93,13 @@ cat > "${STAGING_BUNDLE}/Contents/Info.plist" <<'PLIST'
 PLIST
 
 echo "[5/5] Installing to ${APP_BUNDLE} and ad-hoc signing..."
-# Stop any previously running QwenSpeak app and daemon cleanly before replacing bundle
-pkill -x "${APP_NAME}" 2>/dev/null || true
-pkill -f "qwen_tts_daemon.py" 2>/dev/null || true
-sleep 0.4
+mkdir -p "${INSTALL_DIR}"
+# Only terminate existing instances when installing directly over /Applications/QwenSpeak.app
+if [[ "${NO_KILL}" == "false" && "${INSTALL_DIR}" == "/Applications" ]]; then
+  pkill -x "${APP_NAME}" 2>/dev/null || true
+  pkill -f "qwen_tts_daemon.py" 2>/dev/null || true
+  sleep 0.4
+fi
 
 rm -rf "${APP_BUNDLE}"
 cp -R "${STAGING_BUNDLE}" "${APP_BUNDLE}"
