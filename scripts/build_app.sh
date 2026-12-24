@@ -84,13 +84,14 @@ cat > "${STAGING_BUNDLE}/Contents/Info.plist" <<'PLIST'
 PLIST
 
 echo "[5/5] Installing to ${APP_BUNDLE} and ad-hoc signing..."
-# Stop any previously running QwenSpeak instance cleanly before replacing bundle
+# Stop any previously running QwenSpeak app and daemon cleanly before replacing bundle
 pkill -x "${APP_NAME}" 2>/dev/null || true
-sleep 0.3
+pkill -f "qwen_tts_daemon.py" 2>/dev/null || true
+sleep 0.4
 
 rm -rf "${APP_BUNDLE}"
 cp -R "${STAGING_BUNDLE}" "${APP_BUNDLE}"
-codesign --force --deep --sign - "${APP_BUNDLE}"
+codesign --force --deep --identifier com.duanxin.QwenSpeak --sign - "${APP_BUNDLE}"
 codesign --verify --deep --strict "${APP_BUNDLE}"
 
 echo "Successfully built and installed: ${APP_BUNDLE}"

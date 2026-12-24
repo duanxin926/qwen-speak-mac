@@ -588,10 +588,13 @@ def start_parent_watchdog(expected_parent_pid: int, engine: TTSEngine, server: Q
             time.sleep(2.0)
             current_ppid = os.getppid()
             if current_ppid == 1 or (expected_parent_pid > 1 and not _is_pid_alive(expected_parent_pid)):
-                sys.stderr.write(
-                    f"[daemon] Parent process {expected_parent_pid} exited (ppid={current_ppid}); releasing memory and exiting.\n"
-                )
-                sys.stderr.flush()
+                try:
+                    sys.stderr.write(
+                        f"[daemon] Parent process {expected_parent_pid} exited (ppid={current_ppid}); releasing memory and exiting.\n"
+                    )
+                    sys.stderr.flush()
+                except Exception:
+                    pass
                 try:
                     engine.shutdown()
                 except Exception:
@@ -639,8 +642,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         start_parent_watchdog(args.parent_pid, engine, server)
 
     def _handle_signal(signum: int, _frame: Any) -> None:
-        sys.stderr.write(f"[daemon] Received signal {signum}; shutting down cleanly.\n")
-        sys.stderr.flush()
+        try:
+            sys.stderr.write(f"[daemon] Received signal {signum}; shutting down cleanly.\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
         threading.Thread(target=_graceful_exit, daemon=True).start()
 
     def _graceful_exit() -> None:

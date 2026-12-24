@@ -6,6 +6,11 @@ import QwenSpeakCore
 /// - Preserves natural vocal pitch (`pitch = 0`) while supporting instant 0ms speed changes (`0.8x - 2.0x`) mid-speech.
 /// - Consumes HTTP chunked QPCM frames incrementally and starts speaking on the very first frame.
 /// - Computes live synchronized RMS audio levels via a tap on the timePitch output node.
+///
+/// Concurrency note (Swift 6 strict concurrency):
+/// All Objective-C / CoreAudio / AVFAudio closures (`installTap`, `scheduleBuffer`, `URLSessionDataDelegate`
+/// bridges) MUST be constructed inside `nonisolated static` helpers so Swift 6 never attaches an implicit
+/// `@MainActor` runtime executor assertion (`_swift_task_checkIsolatedSwift`) to a background-queue callback.
 @MainActor
 final class AudioStreamPlayer {
     var onFirstAudioFrame: ((Double) -> Void)?
@@ -35,10 +40,16 @@ final class AudioStreamPlayer {
     private(set) var isPaused = false
     private(set) var isPlaying = false
     private(set) var playbackSpeed: Double = 1.0
+    private(set) var tapCallbackCount: Int = 0
+    private(set) var bufferCompletionCount: Int = 0
 
     init(initialSpeed: Double = 1.0) {
         self.playbackSpeed = PlaybackSpeed.clamped(initialSpeed)
         setupAudioGraph(sampleRate: 24_000)
+    }
+
+    func setOutputVolume(_ volume: Float) {
+        engine.mainMixerNode.outputVolume = max(0.0, min(1.0, volume))
     }
 
     private func setupAudioGraph(sampleRate: Double) {
@@ -66,26 +77,20 @@ final class AudioStreamPlayer {
         engine.connect(timePitch, to: engine.mainMixerNode, format: format)
         currentSampleRate = sampleRate
 
-        // Tap live output for accurately synchronized waveform animation
-        timePitch.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            guard let channelData = buffer.floatChannelData?[0] else { return }
-            let count = Int(buffer.frameLength)
-            guard count > 0 else { return }
-            var sum: Float = 0
-            for i in 0..<count {
-                let v = channelData[i]
-                sum += v * v
-            }
-            let rms = sqrt(sum / Float(count))
-            // Boost slightly for responsive visual metering
-            let normalized = min(1.0, rms * 4.5)
-            Task { @MainActor [weak self] in
-                guard let self, self.isPlaying, !self.isPaused else { return }
-                self.onAudioLevelChanged?(normalized)
-            }
+        // Construct the AVAudioNodeTapBlock in a nonisolated static factory so Swift 6 does NOT
+        // insert a @MainActor isolation check on RealtimeMessenger.mServiceQueue!
+        let tapBlock = Self.makeAudioLevelTapBlock { [weak self] level in
+            self?.handleLiveAudioLevel(level)
         }
+        timePitch.installTap(onBus: 0, bufferSize: 1024, format: format, block: tapBlock)
         tapInstalled = true
         engine.prepare()
+    }
+
+    private func handleLiveAudioLevel(_ normalized: Float) {
+        tapCallbackCount += 1
+        guard isPlaying, !isPaused else { return }
+        onAudioLevelChanged?(normalized)
     }
 
     private func ensureEngineRunning(sampleRate: Double) throws {
@@ -116,22 +121,16 @@ final class AudioStreamPlayer {
         isPlaying = true
         requestStartTime = CFAbsoluteTimeGetCurrent()
 
-        let proxy = StreamDelegateProxy(
+        let proxy = Self.makeStreamDelegateProxy(
             requestID: requestID,
-            onResponse: { [weak self] response in
-                Task { @MainActor [weak self] in
-                    self?.handleHTTPResponse(response, requestID: requestID)
-                }
+            onResponseMain: { [weak self] response in
+                self?.handleHTTPResponse(response, requestID: requestID)
             },
-            onFrames: { [weak self] frames in
-                Task { @MainActor [weak self] in
-                    self?.handleFrames(frames, requestID: requestID)
-                }
+            onFramesMain: { [weak self] frames in
+                self?.handleFrames(frames, requestID: requestID)
             },
-            onComplete: { [weak self] error in
-                Task { @MainActor [weak self] in
-                    self?.handleStreamComplete(error: error, requestID: requestID)
-                }
+            onCompleteMain: { [weak self] error in
+                self?.handleStreamComplete(error: error, requestID: requestID)
             }
         )
 
@@ -242,11 +241,16 @@ final class AudioStreamPlayer {
             scheduledBuffers += 1
 
             let activeReqID = requestID
-            playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.handleBufferPlayed(requestID: activeReqID)
-                }
+            // Construct AVAudioPlayerNodeCompletionHandler in a nonisolated static factory
+            // so CoreAudio's background completion queue never triggers @MainActor isolation traps!
+            let completion = Self.makeBufferCompletionHandler { [weak self] in
+                self?.handleBufferPlayed(requestID: activeReqID)
             }
+            playerNode.scheduleBuffer(
+                buffer,
+                completionCallbackType: .dataPlayedBack,
+                completionHandler: completion
+            )
 
             if !hasReceivedFirstAudio {
                 hasReceivedFirstAudio = true
@@ -269,6 +273,7 @@ final class AudioStreamPlayer {
     }
 
     private func handleBufferPlayed(requestID: String) {
+        bufferCompletionCount += 1
         guard currentRequestID == requestID else { return }
         scheduledBuffers = max(0, scheduledBuffers - 1)
         checkIfFinished(requestID: requestID)
@@ -296,6 +301,64 @@ final class AudioStreamPlayer {
         if streamCompleted && scheduledBuffers == 0 {
             stopInternal(notifyFinish: true)
         }
+    }
+
+    // MARK: - Nonisolated Callback Factories (Swift 6 Background-Queue Safe)
+
+    private nonisolated static func makeAudioLevelTapBlock(
+        onLevelMain: @escaping @MainActor @Sendable (Float) -> Void
+    ) -> AVAudioNodeTapBlock {
+        return { buffer, _ in
+            guard let channelData = buffer.floatChannelData?[0] else { return }
+            let count = Int(buffer.frameLength)
+            guard count > 0 else { return }
+            var sum: Float = 0
+            for i in 0..<count {
+                let v = channelData[i]
+                sum += v * v
+            }
+            let rms = sqrt(sum / Float(count))
+            let normalized = min(1.0, rms * 4.5)
+            DispatchQueue.main.async {
+                onLevelMain(normalized)
+            }
+        }
+    }
+
+    private nonisolated static func makeBufferCompletionHandler(
+        onPlayedMain: @escaping @MainActor @Sendable () -> Void
+    ) -> @Sendable (AVAudioPlayerNodeCompletionCallbackType) -> Void {
+        return { _ in
+            DispatchQueue.main.async {
+                onPlayedMain()
+            }
+        }
+    }
+
+    private nonisolated static func makeStreamDelegateProxy(
+        requestID: String,
+        onResponseMain: @escaping @MainActor @Sendable (URLResponse) -> Void,
+        onFramesMain: @escaping @MainActor @Sendable ([QPCMFrame]) -> Void,
+        onCompleteMain: @escaping @MainActor @Sendable (Error?) -> Void
+    ) -> StreamDelegateProxy {
+        StreamDelegateProxy(
+            requestID: requestID,
+            onResponse: { response in
+                DispatchQueue.main.async {
+                    onResponseMain(response)
+                }
+            },
+            onFrames: { frames in
+                DispatchQueue.main.async {
+                    onFramesMain(frames)
+                }
+            },
+            onComplete: { error in
+                DispatchQueue.main.async {
+                    onCompleteMain(error)
+                }
+            }
+        )
     }
 }
 

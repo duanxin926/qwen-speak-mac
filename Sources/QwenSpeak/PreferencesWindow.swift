@@ -409,7 +409,7 @@ struct PreferencesView: View {
 @MainActor
 final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
     let viewModel: PreferencesViewModel
-    private var axRefreshTimer: Timer?
+    private var axRefreshTask: Task<Void, Never>?
 
     init(viewModel: PreferencesViewModel) {
         self.viewModel = viewModel
@@ -437,7 +437,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
 
     func showAndActivate() {
         viewModel.refreshAccessibilityStatus()
-        startAXRefreshTimer()
+        startAXRefreshTask()
         window?.center()
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
@@ -445,15 +445,17 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        axRefreshTimer?.invalidate()
-        axRefreshTimer = nil
+        axRefreshTask?.cancel()
+        axRefreshTask = nil
     }
 
-    private func startAXRefreshTimer() {
-        axRefreshTimer?.invalidate()
-        axRefreshTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.viewModel.refreshAccessibilityStatus()
+    private func startAXRefreshTask() {
+        axRefreshTask?.cancel()
+        axRefreshTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled, let self else { break }
+                self.viewModel.refreshAccessibilityStatus()
             }
         }
     }

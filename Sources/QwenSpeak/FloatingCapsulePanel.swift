@@ -14,7 +14,7 @@ final class CapsuleViewModel: ObservableObject {
     var onStop: (() -> Void)?
 
     private var pulsePhase: Double = 0
-    private var animationTimer: Timer?
+    private var animationTask: Task<Void, Never>?
     private var targetLevel: Float = 0
 
     func updateAudioLevel(_ rms: Float) {
@@ -42,16 +42,18 @@ final class CapsuleViewModel: ObservableObject {
 
     func startPulseIfNeeded() {
         stopPulse()
-        animationTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 24.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.tickIdleOrLoadingAnimation()
+        animationTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 41_666_667) // ~24 fps
+                guard !Task.isCancelled, let self else { break }
+                self.tickIdleOrLoadingAnimation()
             }
         }
     }
 
     func stopPulse() {
-        animationTimer?.invalidate()
-        animationTimer = nil
+        animationTask?.cancel()
+        animationTask = nil
     }
 
     private func tickIdleOrLoadingAnimation() {

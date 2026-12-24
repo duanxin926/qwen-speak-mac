@@ -31,6 +31,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             exit(ok ? 0 : 1)
         }
 
+        // Handle --self-test-audio real end-to-end audio playback & interruption stress test
+        if args.contains("--self-test-audio") {
+            wireCallbacks()
+            runAudioSelfTest()
+            return
+        }
+
         wireCallbacks()
 
         // Sync initial UI state
@@ -328,6 +335,120 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
                 NSWorkspace.shared.open(url)
             }
+        }
+    }
+
+    // MARK: - End-to-End Audio Stress Test (--self-test-audio)
+
+    private func runAudioSelfTest() {
+        Task { [weak self] in
+            guard let self else { exit(1) }
+            let originalSpeed = self.settings.speed
+            defer {
+                self.settings.speed = originalSpeed
+                self.daemonManager.terminate()
+            }
+
+            // Lower output volume during automated audio hardware stress test
+            self.audioPlayer.setOutputVolume(0.05)
+
+            // 1. Start daemon and wait until model is hot-loaded
+            self.daemonManager.start(idleUnloadMinutes: 0)
+            let loadDeadline = Date().addingTimeInterval(45)
+            while !self.daemonManager.state.isReady && Date() < loadDeadline {
+                if case .error(let msg) = self.daemonManager.state {
+                    fputs("[self-test-audio] FAIL: daemon error: \(msg)\n", stderr)
+                    exit(1)
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            guard self.daemonManager.state.isReady else {
+                fputs("[self-test-audio] FAIL: daemon did not become ready in time\n", stderr)
+                exit(1)
+            }
+
+            // Capture first-frame latency & finish events
+            var firstFrameLatencyMs: Double?
+            var didFinish = false
+            var lastError: String?
+
+            let origFirst = self.audioPlayer.onFirstAudioFrame
+            let origFinish = self.audioPlayer.onPlaybackFinished
+            let origError = self.audioPlayer.onError
+
+            self.audioPlayer.onFirstAudioFrame = { ms in
+                firstFrameLatencyMs = ms
+                origFirst?(ms)
+            }
+            self.audioPlayer.onPlaybackFinished = {
+                didFinish = true
+                origFinish?()
+            }
+            self.audioPlayer.onError = { err in
+                lastError = err
+                origError?(err)
+            }
+
+            // Phase 1: Full streaming playback + mid-speech rate switch (1.0x -> 1.25x)
+            self.audioPlayer.setSpeed(1.0)
+            self.speakText("就绪，实时流式音频与变速测试。", voiceOverride: .vivian)
+            let p1Start = Date()
+            var switchedSpeed = false
+            while !didFinish && lastError == nil && Date().timeIntervalSince(p1Start) < 20 {
+                if firstFrameLatencyMs != nil && !switchedSpeed {
+                    switchedSpeed = true
+                    self.applySpeed(1.25)
+                }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            guard didFinish, lastError == nil, let lat1 = firstFrameLatencyMs else {
+                fputs("[self-test-audio] FAIL Phase 1: didFinish=\(didFinish) err=\(lastError ?? "none")\n", stderr)
+                exit(1)
+            }
+            let tapsAfterP1 = self.audioPlayer.tapCallbackCount
+            let completionsAfterP1 = self.audioPlayer.bufferCompletionCount
+            print(String(format: "[self-test-audio] Phase 1 PASS: first_frame=%.1fms, speed_switched=1.25x, tap_callbacks=%d, buffer_completions=%d", lat1, tapsAfterP1, completionsAfterP1))
+            guard tapsAfterP1 > 0 && completionsAfterP1 > 0 else {
+                fputs("[self-test-audio] FAIL: expected live tap & buffer completion callbacks\n", stderr)
+                exit(1)
+            }
+
+            // Phase 2: Rapid interrupt mid-speech (simulates pressing Option+R twice within 250ms)
+            firstFrameLatencyMs = nil
+            didFinish = false
+            lastError = nil
+            self.speakText("这是一段用于模拟快捷键二次按下即时打断停止的长文本，确认中断与回收过程零崩溃。", voiceOverride: .vivian)
+            let p2WaitStart = Date()
+            while firstFrameLatencyMs == nil && lastError == nil && Date().timeIntervalSince(p2WaitStart) < 10 {
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+            guard firstFrameLatencyMs != nil else {
+                fputs("[self-test-audio] FAIL Phase 2: no first frame before interrupt\n", stderr)
+                exit(1)
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            self.stopSpeaking()
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            print("[self-test-audio] Phase 2 PASS: interrupted cleanly after 250ms with zero crash")
+
+            // Phase 3: Fresh utterance right after interrupt to verify clean engine recovery
+            firstFrameLatencyMs = nil
+            didFinish = false
+            lastError = nil
+            self.applySpeed(1.0)
+            self.speakText("就绪。", voiceOverride: .vivian)
+            let p3Start = Date()
+            while !didFinish && lastError == nil && Date().timeIntervalSince(p3Start) < 15 {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            guard didFinish, lastError == nil, let lat3 = firstFrameLatencyMs else {
+                fputs("[self-test-audio] FAIL Phase 3: didFinish=\(didFinish) err=\(lastError ?? "none")\n", stderr)
+                exit(1)
+            }
+            let axTrusted = SelectionGrabber.isAccessibilityTrusted(prompt: false)
+            print(String(format: "[self-test-audio] Phase 3 PASS: recovery_first_frame=%.1fms, total_tap_callbacks=%d, total_buffer_completions=%d, ax_trusted=%@", lat3, self.audioPlayer.tapCallbackCount, self.audioPlayer.bufferCompletionCount, axTrusted ? "true" : "false"))
+            fflush(stdout)
+            exit(0)
         }
     }
 }

@@ -102,29 +102,23 @@ final class DaemonManager {
             proc.environment = env
 
             let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
             proc.standardOutput = stdoutPipe
-            proc.standardError = stderrPipe
 
-            // Stream daemon stderr to ~/Library/Application Support/QwenSpeak/daemon.log
+            // Redirect daemon stderr directly to daemon.log file handle (no Swift Pipe readabilityHandler
+            // on a background GCD queue and no BrokenPipeError if the host app exits).
             let logURL = daemonLogFile
             FileManager.default.createFile(atPath: logURL.path, contents: nil)
             let logHandle = try? FileHandle(forWritingTo: logURL)
-            stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                if !data.isEmpty {
-                    try? logHandle?.write(contentsOf: data)
-                }
+            if let logHandle {
+                proc.standardError = logHandle
             }
 
-            proc.terminationHandler = { [weak self] terminatedProc in
-                stderrPipe.fileHandleForReading.readabilityHandler = nil
-                try? logHandle?.close()
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if !self.isShuttingDown {
-                        self.state = .error("守护进程意外退出 (code \(terminatedProc.terminationStatus))")
-                    }
+            // Construct Process.terminationHandler in a nonisolated static factory so Swift 6
+            // never attaches a @MainActor executor assertion to Foundation's background wait queue.
+            proc.terminationHandler = Self.makeTerminationHandler(logHandle: logHandle) { [weak self] status in
+                guard let self else { return }
+                if !self.isShuttingDown {
+                    self.state = .error("守护进程意外退出 (code \(status))")
                 }
             }
 
@@ -170,6 +164,19 @@ final class DaemonManager {
                 ]
             )
         }.value
+    }
+
+    private nonisolated static func makeTerminationHandler(
+        logHandle: FileHandle?,
+        onTerminatedMain: @escaping @MainActor @Sendable (Int32) -> Void
+    ) -> @Sendable (Process) -> Void {
+        return { terminatedProc in
+            try? logHandle?.close()
+            let status = terminatedProc.terminationStatus
+            DispatchQueue.main.async {
+                onTerminatedMain(status)
+            }
+        }
     }
 
     private nonisolated static func runCommand(executable: URL, arguments: [String]) throws {
